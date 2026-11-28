@@ -13,6 +13,61 @@ import particles_rhs
 ##import my-ast
 
 assumed_boundary = None
+#parse_line is a pure function of its arguments and is called ~3 times per source line, memoize it
+_parse_line_cache = {}
+_parse_line_cache_lower = {}
+#modules of which only the implementation chosen in Makefile.local is read
+selectable_modules = frozenset(["solid_cells_ogrid","solid_cells_ogrid_cdata","solid_cells_ogrid_sub","solid_cells","borderprofiles","special","density","energy","hydro","forcing","gravity","viscosity","poisson","neutralvelocity","neutraldensity","weno_transport","magnetic","deriv","equationofstate","pscalar","radiation","chiral","poisson","selfgravity","particles","pointmasses","shear","heatflux","detonate","chemistry","cosmicray","cosmicrayflux","opacity","fixed_point","testfield","testflow","magnetic_meanfield","timestep","particles_main"])
+_re_paren_slash = re.compile(r"\(/\s*")
+_re_ws_slash = re.compile(r"\s*/")
+_re_comma_ws = re.compile(r",\s*")
+#characters that may not precede a "(" of a function call / that end a function name
+_func_call_prev_chars = frozenset(r"!^'=''\/+-.*\(\)<>^;:,")
+_function_call_candidates_cache = {}
+_writes_from_line_cache = {}
+def parse_function_call_parameters(line,index):
+    """Parameters of the call whose ( is at line[index]: (list of nonempty stripped parameters, index after the closing bracket)"""
+    current_index = index+1
+    number_of_right_brackets = 1
+    number_of_left_brackets = 0
+    num_of_single_quotes = 0
+    num_of_double_quotes = 0
+    parameter_list_start_index = current_index
+    while(number_of_right_brackets>number_of_left_brackets):
+        if line[current_index] == "'" and num_of_double_quotes %2 == 0:
+            num_of_single_quotes += 1
+        if line[current_index] == '"' and num_of_single_quotes %2 == 0:
+            num_of_double_quotes += 1
+        if line[current_index] == "(" and num_of_double_quotes %2 == 0 and num_of_single_quotes %2 == 0:
+            number_of_right_brackets += 1
+        elif line[current_index] == ")" and num_of_double_quotes %2 == 0 and num_of_single_quotes %2 == 0: 
+            number_of_left_brackets += 1
+        current_index += 1
+    parameter_list = line[parameter_list_start_index:current_index-1]
+    parameters = []
+    param_start = 0
+    ##if inside brackets they are array indexes
+    num_of_left_brackets = 0
+    num_of_right_brackets= 0
+    num_of_single_quotes = 0
+    num_of_double_quotes = 0
+    if "," in parameter_list:
+        for char_index, char in enumerate(parameter_list):
+            if char == "'" and num_of_double_quotes %2 == 0:
+                num_of_single_quotes += 1
+            elif char == '"' and num_of_single_quotes %2 == 0:
+                num_of_double_quotes += 1
+            elif char == "(":
+                num_of_left_brackets = num_of_left_brackets + 1
+            elif char == ")":
+                num_of_right_brackets = num_of_right_brackets + 1
+            elif char == "," and num_of_left_brackets == num_of_right_brackets and num_of_double_quotes %2 == 0 and num_of_single_quotes %2 == 0: 
+                parameters.append(parameter_list[param_start:char_index].strip())
+                param_start = char_index+1
+    ## add last param
+    parameters.append(parameter_list[param_start:].strip())
+    return (tuple(param for param in parameters if len(param) > 0), current_index)
+
 def format_lines(lines):
     tab = '  '
     n_tabs = 0
@@ -1947,8 +2002,15 @@ def pushpar_dim(dim):
   #only the cparam sizes (nx, mz, ...) are known in the DSL without it.
   return re.sub(r"__mod__cparam\b", "", dim)
 
+_remove_mod_re = re.compile(r"__mod__[^ \[\]':.;!,/*+\-<>=()]*",re.IGNORECASE)
+_remove_mod_twice_re = re.compile(r"__mod__[^ \[\]':.;!,/*+\-<>=()]*__mod__",re.IGNORECASE)
 def remove_mod(x):
-  remove_indexes = []
+  if "__mod__" not in x.lower():
+    return x
+  #a word with a single __mod__ loses everything from __mod__ on; words with several __mod__ take the general path below
+  if x.isascii() and not _remove_mod_twice_re.search(x):
+    return _remove_mod_re.sub("",x)
+  remove_indexes = set()
   buffer = ""
   start_index = 0
   #by setting it to lower works independent of lower/upper-case
@@ -1958,8 +2020,7 @@ def remove_mod(x):
         end_index = start_index + len(buffer)-1
         len_after = len(buffer.split("__mod__")[1])
         remove_len = len_after + len("__mod__")
-        for i in range(remove_len):
-          remove_indexes.append(end_index-i)
+        remove_indexes.update(range(end_index-remove_len+1,end_index+1))
         i = start_index
       start_index = j+1
       buffer = ""
@@ -1969,8 +2030,7 @@ def remove_mod(x):
     end_index = start_index + len(buffer)-1
     len_after = len(buffer.split("__mod__")[1])
     remove_len = len_after + len("__mod__")
-    for i in range(remove_len):
-      remove_indexes.append(end_index-i)
+    remove_indexes.update(range(end_index-remove_len+1,end_index+1))
 
   return "".join([y[1] for y in enumerate(x) if y[0] not in remove_indexes])
 def get_mod_name(x,module):
@@ -1988,15 +2048,28 @@ def get_mod_from_physics_name(x):
       return "equationofstate"
 def unique_list(list):
     res = []
-    for x in list:
-        if x not in res:
-            res.append(x)
-    return res
+    seen = set()
+    try:
+        for x in list:
+            if x not in seen:
+                seen.add(x)
+                res.append(x)
+        return res
+    except TypeError:
+        #unhashable elements
+        res = []
+        for x in list:
+            if x not in res:
+                res.append(x)
+        return res
 def get_struct_name_from_init(line):
     if "::" in line:
         return line.split("::")[1].strip()
     return line.split(" ")[1].split(",")[0].strip()
 def check_if_in_struct(line,current_val):
+    #both the start and the end of a type need the word type
+    if "type" not in line:
+        return current_val
     if "end" not in line and (line.split(" ")[0].split(",")[0].strip() == "type" and len(line.split("::")) == 1) or (line.split(" ")[0].split(",")[0].strip() == "type" and "(" not in line.split("::")[0]):
         return True
     if current_val and ("endtype" in line.lower().strip()  or "end type" in line.lower().strip()):
@@ -2010,6 +2083,8 @@ def is_contains_line(line,next_line):
       return 
     if next_line[0] == "!":
       return False
+    if not (next_line.startswith("function") or next_line.startswith("subroutine")):
+      return None
     return (re.match(r"function\s+.+\(.+\)",next_line) or re.match(r"subroutine\s+.+\(.+\)",next_line))
 def parse_declaration_value(value):
     num_of_left_brackets = 0
@@ -2302,7 +2377,16 @@ def common_data(list1, list2):
     return result
 def get_segment_indexes(segment,line,dims):
     return get_indexes(line[segment[1]:segment[2]],segment[0],dims)
+_get_indexes_cache = {}
 def get_indexes(segment,var,dim):
+    #pure function of its arguments, called again and again for the same array accesses
+    key = (segment,var,dim)
+    res = _get_indexes_cache.get(key)
+    if res is None:
+        res = tuple(get_indexes_uncached(segment,var,dim))
+        _get_indexes_cache[key] = res
+    return list(res)
+def get_indexes_uncached(segment,var,dim):
     pattern = var + r"\s*\((.*)\)"
     index_search = re.search(pattern,segment)
     indexes = [":" for i in range(dim)]
@@ -2371,9 +2455,26 @@ def is_variable_line(line_elem):
 def names_in_text(names, text):
     """Returns the names that are substrings of text, i.e. {name for name in names if name in text}.
     A name made of word characters can only occur inside a run of word characters, so for those
-    it is enough to search the distinct word runs of text, which is much shorter than text."""
-    word_runs = "\n".join(set(re.findall(r"\w+", text)))
-    return {name for name in names if (name in word_runs if re.fullmatch(r"\w+", name) else name in text)}
+    it is enough to check the substrings (of the lengths of the names) of the distinct word runs of text."""
+    word_runs = set(_word_run_regex.findall(text))
+    word_names = []
+    res = set()
+    for name in names:
+        if _word_run_regex.fullmatch(name):
+            word_names.append(name)
+        elif name in text:
+            res.add(name)
+    lengths = {len(name) for name in word_names}
+    substrings = set()
+    for run in word_runs:
+        run_len = len(run)
+        for length in lengths:
+            if length <= run_len:
+                for start in range(run_len-length+1):
+                    substrings.add(run[start:start+length])
+    res.update(name for name in word_names if name in substrings)
+    return res
+_word_run_regex = re.compile(r"\w+")
 class ExcludingView:
     """Membership-only view of the keys of base that are not in excluded."""
     __slots__ = ("base", "excluded")
@@ -2393,11 +2494,34 @@ class MergedView:
     def __getitem__(self, key):
         return self.override[key] if key in self.override else self.base[key]
 def merge_dictionaries(dict1, dict2):
-    merged_dict = {}
-    merged_dict.update(dict1)
+    #dict.copy is much faster than updating an empty dict
+    merged_dict = dict1.copy() if type(dict1) is dict else dict(dict1)
     merged_dict.update(dict2)
     return merged_dict
+def no_variable_can_occur(line,variables,word_delimiters=None):
+  """Conservative check used for fast paths: True only if no key of variables can be found by a scanner whose
+  candidate names are contiguous substrings of line (holds for lines without quotes).
+  With word_delimiters the candidates are also known to be the delimiter separated words (and their % prefixes)."""
+  if "'" in line or '"' in line:
+    return False
+  if (type(variables) is dict or type(variables) is set or type(variables) is frozenset) and len(variables) <= 64:
+    return not any(key in line for key in variables)
+  if word_delimiters is None:
+    return False
+  for word in word_delimiters.split(line):
+    if word in variables or word.strip() in variables:
+      return False
+    if "%" in word:
+      prefix = word.split("%")[0]
+      if prefix in variables or prefix.strip() in variables:
+        return False
+  return True
+_var_name_segment_delimiters = re.compile(r"[ ':.;!,/*+\-<>=()\[\]]")
 def get_var_name_segments(line,variables,structs=False):
+  if no_variable_can_occur(line,variables,_var_name_segment_delimiters):
+    return []
+  if "'" not in line and '"' not in line:
+    return get_var_name_segments_no_quotes(line,variables,structs)
   buffer = ""
   res = []
   start_index = 0
@@ -2456,7 +2580,73 @@ def get_var_name_segments(line,variables,structs=False):
     #end_index = len(line) if structs else start_index + len(buffer)
     res.append((buffer,start_index,start_index + len(buffer)))
   return res
+def get_var_name_segments_no_quotes(line,variables,structs):
+  #same as the general loop of get_var_name_segments for lines without quotes, but steps from delimiter to delimiter
+  res = []
+  start_index = 0
+  num_of_left_brackets = 0
+  num_of_right_brackets = 0
+  for match in _var_name_segment_delimiters.finditer(line):
+    i = match.start()
+    char = line[i]
+    if char  == "(":
+      num_of_left_brackets += 1
+    elif char  == ")":
+      num_of_right_brackets += 1
+    if i > start_index:
+      buffer = line[start_index:i]
+      if buffer.split("%")[0] in variables:
+        buffer = buffer.split("%")[0]
+        if structs:
+          end_index = i
+        else:
+          end_index = start_index + len(buffer)
+        #inside brackets
+        if num_of_left_brackets != num_of_right_brackets:
+          nsi = i
+          while line[nsi] in " ":
+            nsi += 1
+          #a named param type so don't change it
+          if line[nsi] not in "=":
+            res.append((buffer,start_index,end_index))
+          else:
+            #if == then it is equaility check not named param type
+            if line[nsi+1] in "=":
+              res.append((buffer,start_index,end_index))
+            #expections are do,if,where,forall
+            elif len(line)>=3 and line[:3] == "do":
+              res.append((buffer,start_index,end_index))
+            elif len(line)>=len("forall") and line[:len("forall")] == "forall":
+              res.append((buffer,start_index,end_index))
+        else:
+            res.append((buffer,start_index,end_index))
+    start_index=i+1
+  buffer = line[start_index:]
+  if buffer.strip() in variables:
+    res.append((buffer,start_index,len(line)))
+  elif buffer.split("%")[0].strip() in variables:
+    buffer = buffer.split("%")[0].strip()
+    res.append((buffer,start_index,start_index + len(buffer)))
+  return res
+_variable_segments_word = re.compile(r"[^ {.!,/*+\-<>=()]*")
+_replace_variable_delimiters = frozenset(" !,/*+-<>=()[];:.")
+_replace_variable_word = re.compile(r"[^ !,/*+\-<>=()\[\];:.]+")
+_variable_segments_cache = {}
 def get_variable_segments(line, variables):
+    #only membership in variables matters, so for lists and sets the result is cached by (line, set of variables)
+    if type(variables) is list or type(variables) is set:
+        if not variables:
+            return []
+        key = (line,frozenset(variables))
+        res = _variable_segments_cache.get(key)
+        if res is None:
+            res = tuple(get_variable_segments_uncached(line,key[1]))
+            _variable_segments_cache[key] = res
+        return list(res)
+    return get_variable_segments_uncached(line,variables)
+def get_variable_segments_uncached(line, variables):
+    if no_variable_can_occur(line,variables):
+        return []
     check_string = ""
     accumulating = False
     start_index = 0
@@ -2468,6 +2658,9 @@ def get_variable_segments(line, variables):
     num_of_right_brackets = 0
     num_of_single_quotes = 0
     num_of_double_quotes = 0
+    #without quotes, the characters of a word outside of indexes can be added at once since
+    #only the check at the end of the word can match (it needs a delimiter or the end of line after it)
+    skip_words = "'" not in line and '"' not in line
     while i < len(line):
         char = line[i]
         if num_of_single_quotes %2 == 0 and char == "'":
@@ -2491,6 +2684,10 @@ def get_variable_segments(line, variables):
                       res.append((var,start_index,i))
               check_string = ""
               start_index = i + 1
+          elif skip_words and not inside_indexes:
+              word_end = _variable_segments_word.match(line,i).end()
+              check_string = check_string + line[i:word_end]
+              i = word_end-1
           else:
               check_string = check_string + char
         if check_string in variables:
@@ -2511,9 +2708,17 @@ def get_variable_segments(line, variables):
     return res
 
 def replace_variable(line, old_var, new_var):
-    check_string = ""
+    if old_var not in line:
+        return line
     indexes = []
-    for i, char in enumerate(line):
+    if old_var and not any(char in _replace_variable_delimiters for char in old_var):
+        #the loop below finds the delimiter separated words equal to old_var
+        indexes = [match.span() for match in _replace_variable_word.finditer(line) if match.group() == old_var]
+        line_iter = ()
+    else:
+        line_iter = enumerate(line)
+    check_string = ""
+    for i, char in line_iter:
         if char in  " !,/*+-<>=()[];:.":
             check_string = ""
         else:
@@ -2625,13 +2830,20 @@ def parse_variable(line_segment):
         res = res[0:end_index]
     return res
 
+_used_variables_space_table = str.maketrans({character: " " for character in ["/",";",":", ",","+","-","*","(",")","=","<","!",">","[","]","."]})
+_used_variables_cache = {}
 def get_used_variables_from_line(line,parse=True):
-    characters_to_space= ["/",";",":", ",","+","-","*","(",")","=","<","!",">","[","]","."]
-    for character in characters_to_space:
-        line = line.replace(character, " ")
-    if not parse:
-        return [x.strip() for x in line.split(" ")]
-    return [parse_variable(part) for part in [x.strip() for x in line.split(" ")]]
+    #pure function of its arguments, cached since the same lines are analyzed many times
+    key = (line,parse)
+    res = _used_variables_cache.get(key)
+    if res is None:
+        spaced_line = line.translate(_used_variables_space_table)
+        if not parse:
+            res = tuple(x.strip() for x in spaced_line.split(" "))
+        else:
+            res = tuple(parse_variable(x.strip()) for x in spaced_line.split(" "))
+        _used_variables_cache[key] = res
+    return list(res)
 def get_used_variables(lines):
     res = []
     for line in lines:
@@ -3312,9 +3524,19 @@ class Parser:
 
 
     def parse_line(self, line,to_lower=True):
-        line = re.sub(r"\(/\s*", r"(/", line)
-        line = re.sub(r"\s*/", r"/", line)
-        line = re.sub(r",\s*", r",", line)
+        cache = _parse_line_cache_lower if to_lower else _parse_line_cache
+        res = cache.get(line)
+        if res is None:
+            res = self._parse_line_uncached(line,to_lower)
+            cache[line] = res
+        return res
+
+    def _parse_line_uncached(self, line,to_lower=True):
+        if "/" in line:
+            line = _re_paren_slash.sub("(/", line)
+            line = _re_ws_slash.sub("/", line)
+        if "," in line:
+            line = _re_comma_ws.sub(",", line)
         if len(line) == 0:
             return line
         if line[0] == "!":
@@ -3326,6 +3548,16 @@ class Parser:
             if(to_lower): res = res.lower()
             return res
         ## remove comment at end of the line
+        if "'" not in line and '"' not in line:
+            iter_index = line.find("!")
+            while iter_index != -1:
+                if iter_index+1==len(line) or line[iter_index+1] != "=":
+                    line = line[0:iter_index]
+                    break
+                iter_index = line.find("!",iter_index+1)
+            res = line.strip()
+            if(to_lower): res = res.lower()
+            return res
         iter_index = len(line)-1;
         num_of_single_quotes = 0
         num_of_double_quotes = 0
@@ -3527,13 +3759,14 @@ class Parser:
         is_public_declaration = False
         if type == "public":
             is_public_declaration = True
-        allocatable = "allocatable" in [x.strip() for x in start.split(",")]
-        saved_variable = "save" in [x.strip() for x in start.split(",")]
-        public = "public" in [x.strip() for x in start.split(",")]
-        is_parameter = "parameter" in [x.strip() for x in start.split(",")]
-        is_pointer = "pointer" in [x.strip() for x in start.split(",")]
-        is_target = "target" in [x.strip() for x in start.split(",")]
-        public_attribute = "public" in [x.strip() for x in start.split(",")]
+        attributes = {x.strip() for x in start.split(",")}
+        allocatable = "allocatable" in attributes
+        saved_variable = "save" in attributes
+        public = "public" in attributes
+        is_parameter = "parameter" in attributes
+        is_pointer = "pointer" in attributes
+        is_target = "target" in attributes
+        public_attribute = "public" in attributes
         writes = []
         if is_parameter or "=" in line:
             #could be used to get the correct value for nwgrid but breaks other things for some reason
@@ -3550,7 +3783,7 @@ class Parser:
             #     # pexit(line)
 
             writes = self.get_writes_from_line(line)
-        is_optional = "optional" in [x.strip() for x in start.split(",")]
+        is_optional = "optional" in attributes
         dimension = []
         if "dimension" in start:
             _, end = [(m.start(0), m.end(0)) for m in re.finditer("dimension", start)][0]
@@ -3696,6 +3929,12 @@ class Parser:
                     if variable_name not in self.file_info[filename]["variables"]:
                         self.file_info[filename]["variables"][variable_name] = var_object
 
+    def is_not_chosen_module_file(self,filepath,module_name):
+        file_end = filepath.split("/")[-1].split(".")[0].strip().lower()
+        if "/special/" in filepath and file_end not in self.chosen_modules["special"]:
+            return True
+        return module_name in selectable_modules and file_end not in self.chosen_modules[module_name]
+
     def get_lines(self, filepath, start_range=0, end_range=math.inf, include_comments=False):
         if not os.path.isfile(filepath):
             return []
@@ -3713,10 +3952,23 @@ class Parser:
 
 
             with open(filepath,"r") as file:
+                #if the first statement of the file is the module line of a not chosen implementation, the rest
+                #of the file is not needed (get_lines below would return at that line as well)
+                check_first_statement = True
                 for x in file:
-                    line = self.parse_line(x,False)
+                    #raw lines are seen once, so skip the parse_line cache
+                    line = self._parse_line_uncached(x,False)
                     read_lines.append(line.lower())
-                    match = re.search(r"include\s+(.+\.(h|inc))",line)
+                    if check_first_statement and line and line[0] != "!":
+                        check_first_statement = False
+                        first_statement = read_lines[-1].strip()
+                        if ";" not in first_statement and first_statement[-1] != "&" and len(first_statement.split(" ")) > 1:
+                            words = first_statement.split(" ")
+                            if words[0].strip() == "module" and words[1].strip() != "procedure" and self.is_not_chosen_module_file(filepath,words[1].strip().lower()):
+                                self.file_info[filepath] = {"is_program_file": False,"used_modules":{},"variables": {}}
+                                self.not_chosen_files.append(filepath)
+                                return
+                    match = "include" in line and re.search(r"include\s+(.+\.(h|inc))",line)
                     if match and line[0] != "!":
                         header_filename = match.group(1).replace("'","").replace('"',"")
                         header_filepath = filepath.rsplit("/",1)[0].strip() + "/" + header_filename
@@ -3745,9 +3997,10 @@ class Parser:
                     for line in parts:
                         if line[0] != '!':
                             search_line = line.lower().strip()
+                            search_words = search_line.split(" ")
 
-                            if len(search_line.split(" ")) == 2 and search_line.split(" ")[0] == "external":
-                                func_name = search_line.split(" ")[1].strip()
+                            if len(search_words) == 2 and search_words[0] == "external":
+                                func_name = search_words[1].strip()
                                 self.func_info[func_name] = {"files": [], "lines": {filepath: []}}
                                 self.external_funcs.append(func_name)
                             if search_line[:len("program")] == "program":
@@ -3756,16 +4009,12 @@ class Parser:
                                 #don't need to rest since this file will not be used
                                 if filepath != self.main_program:
                                     return
-                            if search_line.split(" ")[0].strip() == "module" and search_line.split(" ")[1].strip() != "procedure":
+                            if search_words[0].strip() == "module" and search_words[1].strip() != "procedure":
                                 has_module_line = True
                                 in_static_variables_declaration = True
-                                module_name = search_line.split(" ")[1].strip().lower()
+                                module_name = search_words[1].strip().lower()
                                 #choose only the chosen module files
-                                file_end = filepath.split("/")[-1].split(".")[0].strip().lower()
-                                if "/special/" in filepath and file_end not in self.chosen_modules["special"]:
-                                    self.not_chosen_files.append(filepath)
-                                    return
-                                if module_name in ["solid_cells_ogrid","solid_cells_ogrid_cdata","solid_cells_ogrid_sub","solid_cells","borderprofiles","special","density","energy","hydro","forcing","gravity","viscosity","poisson","neutralvelocity","neutraldensity","weno_transport","magnetic","deriv","equationofstate","pscalar","radiation","chiral","poisson","selfgravity","particles","pointmasses","shear","heatflux","detonate","chemistry","cosmicray","cosmicrayflux","opacity","fixed_point","testfield","testflow","magnetic_meanfield","timestep","particles_main"] and file_end not in self.chosen_modules[module_name]:
+                                if self.is_not_chosen_module_file(filepath,module_name):
                                   self.not_chosen_files.append(filepath)
                                   return
                                 elif "deriv_8th" in filepath: 
@@ -3783,8 +4032,10 @@ class Parser:
                             #An end line must not start a procedure: after an internal procedure (contains inside a subroutine)
                             #its end line already closed in_sub_name, and the end line of the outer procedure would otherwise
                             #open a new procedure of that name which swallows the following ones (e.g. pushpars2c in chiral.f90)
-                            if not in_sub_name and not re.match(r"end\s*(subroutine|function)\b",search_line):
-                                search = re.search(r"\s?subroutine\s*([a-zA-Z0-9_-]*?)($|\s|\()", search_line)
+                            has_subroutine = "subroutine" in search_line
+                            has_function = "function" in search_line
+                            if not in_sub_name and (has_subroutine or has_function) and not re.match(r"end\s*(subroutine|function)\b",search_line):
+                                search = has_subroutine and re.search(r"\s?subroutine\s*([a-zA-Z0-9_-]*?)($|\s|\()", search_line)
                                 if(search and "subroutine" in search_line):
                                     sub_name = search.groups()[0].strip()
                                     if sub_name not in self.func_info:
@@ -3799,7 +4050,7 @@ class Parser:
                                         self.func_info[sub_name]["files"] = []
                                     in_sub_name = sub_name
                                     start = True
-                                search = re.search(r"\s?function\s*([a-zA-Z0-9_-]*?)($|\s|\()", search_line)
+                                search = (not in_sub_name) and has_function and re.search(r"\s?function\s*([a-zA-Z0-9_-]*?)($|\s|\()", search_line)
                                 if(not in_sub_name and search and "function" in search_line):
                                     sub_name = search.groups()[0].strip()
                                     if sub_name not in self.func_info:
@@ -3861,15 +4112,16 @@ class Parser:
                         
                         lines.append(line)
                         if line[0] != "!":
-                            if index<len(read_lines)-1:
-                                next_line = self.parse_line(read_lines[index].strip())
-                            else:
-                                next_line = ""
                             if not in_public:
                                 in_public = line.strip() == "public"
                             else:
                                 in_public = not line.strip() == "private"
-                            in_static_variables_declaration = in_static_variables_declaration and not is_contains_line(line,next_line)
+                            if in_static_variables_declaration:
+                                if index<len(read_lines)-1:
+                                    next_line = self.parse_line(read_lines[index].strip())
+                                else:
+                                    next_line = ""
+                                in_static_variables_declaration = not is_contains_line(line,next_line)
                             was_in_struct = in_struct
                             in_struct = check_if_in_struct(line,in_struct)
                             if not was_in_struct and in_struct:
@@ -3890,7 +4142,11 @@ class Parser:
             self.lines[filepath] = lines
             if filepath not in self.file_info:
                 self.file_info[filepath] = {}
-        res = [x[1] for x in enumerate(self.lines[filepath]) if x[0] >= start_range and x[0] <= end_range]
+        file_lines = self.lines[filepath]
+        if start_range <= 0 and end_range >= len(file_lines)-1:
+            res = list(file_lines)
+        else:
+            res = file_lines[max(start_range,0):(len(file_lines) if end_range == math.inf else max(end_range+1,0))]
         if not include_comments:
             res = [x for x in res if x[0] != "!"] 
         return res
@@ -3981,6 +4237,18 @@ class Parser:
 
 
     def get_writes_from_line(self,line,count=0,to_lower=True):
+        #the parse of a line is cached; is_static depends on the current static variables so it is evaluated per call
+        if "=" not in line:
+            return []
+        key = (line,to_lower)
+        writes = _writes_from_line_cache.get(key)
+        if writes is None:
+            writes = self.get_writes_from_line_uncached(line,to_lower)
+            _writes_from_line_cache[key] = writes
+        static_variables = self.static_variables
+        return [{"variable": variable, "line_num": count, "line": stripped_line, "is_static": write in static_variables, "value": val} for (variable,stripped_line,write,val) in writes]
+
+    def get_writes_from_line_uncached(self,line,to_lower=True):
         res = []
         index = 0
         start_index = 0
@@ -4014,7 +4282,7 @@ class Parser:
                     val = line.split("=",1)[1].strip()
                 if variable == "":
                     pexit("empty variable: ",line)
-                res.append({"variable": variable, "line_num": count, "line": line, "is_static": write in self.static_variables, "value": val})
+                res.append((variable,line,write,val))
                 variable_num += 1
                 start_index = index
             elif elem == "(":
@@ -4066,94 +4334,83 @@ class Parser:
     def get_function_calls_in_line(self, line, local_variables,exclude_variable_lines=True):
         return self.get_function_calls([line],local_variables, exclude_variable_lines)
     def get_function_calls(self,lines, local_variables,exclude_variable_lines=True):
+        #The scan of a line does not depend on the variables, so it is cached per line (see function_call_candidates);
+        #only the decision whether a name(...) is an array access or a call is done here.
         function_calls = []
+        added_names = set()
+        static_variables = self.static_variables
         if exclude_variable_lines:
             lines = filter(lambda x: not is_variable_line(x),lines)
         for line_index, line in enumerate(lines):
             line = line.lower()
-            function_call_indexes = []
+            paren_candidates, call_candidates = self.function_call_candidates(line)
+            #get normal function calls i.e. with parameters and () brackets
+            for candidate in paren_candidates:
+                function_name = candidate[0]
+                if function_name.lower() not in static_variables and function_name.lower() not in local_variables:
+                    if candidate[3] is None:
+                        candidate[3] = parse_function_call_parameters(line,candidate[2])
+                    parameters, current_index = candidate[3]
+                    if len(function_name) >0 and "%" not in function_name and not function_name.isnumeric():
+                        function_calls.append({"function_name": function_name, "parameters": list(parameters), "range": (candidate[1],current_index), "line": line, "line_num":line_index})
+                        added_names.add(function_name)
+            #get function calls with call function i.e. call infront and no brackets
+            for function_name, save_index, index in call_candidates:
+                #don't add duplicates, no need since no parameters
+                if function_name not in added_names:
+                    function_name = function_name.strip()
+                    ## % check is since the we can have for example p%inds(1) and %inds(1) would be marked as a function call.
+                    if len(function_name) > 0 and "%" not in function_name and not function_name.isnumeric():
+                        function_calls.append({"function_name": function_name, "parameters": [],"line":line,"range":(save_index,index), "line_num":line_index})
+                        added_names.add(function_name)
+        res =  [function_call for function_call in function_calls if not function_call["function_name"].isspace()]
+        return res
+
+    def function_call_candidates(self,line):
+        """Returns (paren_candidates, call_candidates) of a lower case line.
+        paren_candidates: [name, start index, index of (, None or (parameters, end index)] for each name(...);
+        the parameters are parsed lazily since array accesses do not need them.
+        call_candidates: (name, start index, end index) for each call name without brackets."""
+        cached = _function_call_candidates_cache.get(line)
+        if cached is not None:
+            return cached
+        function_call_indexes = []
+        if "(" not in line:
+            pass
+        elif "'" not in line and '"' not in line:
+            i = line.find("(")
+            while i != -1:
+                if i==0 or line[i-1] not in _func_call_prev_chars:
+                    function_call_indexes.append(i)
+                i = line.find("(",i+1)
+        else:
             num_of_single_quotes = 0
             num_of_double_quotes = 0
-            #get normal function calls i.e. with parameters and () brackets
             for i in range(len(line)):
                 if line[i] == "'":
                     num_of_single_quotes += 1
                 if line[i] == '"':
                     num_of_double_quotes += 1
-                if line[i] == "(" and (i==0 or line[i-1] not in r"!^'=''\/+-.*\(\)<>^;:,") and num_of_double_quotes %2 == 0 and num_of_single_quotes %2 == 0:
+                if line[i] == "(" and (i==0 or line[i-1] not in _func_call_prev_chars) and num_of_double_quotes %2 == 0 and num_of_single_quotes %2 == 0:
                     function_call_indexes.append(i)
-            for index in function_call_indexes:
-                current_index = index-1
-                if line[current_index] == " ":
-                    while(line[current_index] == " "):
-                        current_index -= 1
-                while(line[current_index] not in r" !^'=''\/+-.*\(\)<>^,;:" and current_index >= 0):
+        paren_candidates = []
+        for index in function_call_indexes:
+            current_index = index-1
+            if line[current_index] == " ":
+                while(line[current_index] == " "):
                     current_index -= 1
-                current_index +=1
-                function_name = self.get_function_name(line[current_index:index])
-                save_index = current_index
-                current_index = index
-                function_name = function_name.strip()
-                if function_name.lower() not in self.static_variables and function_name.lower() not in local_variables:
-                    #step through (
-                    current_index +=1
-                    number_of_right_brackets = 1
-                    number_of_left_brackets = 0
-                    num_of_single_quotes = 0
-                    num_of_double_quotes = 0
-                    parameter_list_start_index = current_index
-                    #print(line)
-                    while(number_of_right_brackets>number_of_left_brackets):
-                        if line[current_index] == "'" and num_of_double_quotes %2 == 0:
-                            num_of_single_quotes += 1
-                        if line[current_index] == '"' and num_of_single_quotes %2 == 0:
-                            num_of_double_quotes += 1
-                        if line[current_index] == "(" and num_of_double_quotes %2 == 0 and num_of_single_quotes %2 == 0:
-                            number_of_right_brackets += 1
-                        elif line[current_index] == ")" and num_of_double_quotes %2 == 0 and num_of_single_quotes %2 == 0: 
-                            number_of_left_brackets += 1
-                        
-                        current_index += 1
-                     
-                    parameter_list = line[parameter_list_start_index:current_index-1]
-                    parameters = []
-                    param ="" 
-                    ##if inside brackets they are array indexes
-                    num_of_left_brackets = 0
-                    num_of_right_brackets= 0
-                    num_of_single_quotes = 0
-                    num_of_double_quotes = 0
-                    for char in parameter_list:
-                        if char == "'" and num_of_double_quotes %2 == 0:
-                            num_of_single_quotes += 1
-                        if char == '"' and num_of_single_quotes %2 == 0:
-                            num_of_double_quotes += 1
-                        if char == "(":
-                            num_of_left_brackets = num_of_left_brackets + 1
-                        if char == ")":
-                            num_of_right_brackets = num_of_right_brackets + 1
-                        if char == "," and num_of_left_brackets == num_of_right_brackets and num_of_double_quotes %2 == 0 and num_of_single_quotes %2 == 0: 
-                            parameters.append(param.strip())
-                            param = ""
-                        else:
-                            param = param + char
-                    ## add last param
-                    parameters.append(param.strip())
-                    #if multithreading analysis
-                    if(False):
-                        for i, param in enumerate(parameters):
-                            if len(param) > 0 and param[0] == "-":
-                                parameters[i] = param[1:]
-                    function_name = function_name.strip()
-                    if len(function_name) >0 and "%" not in function_name and not function_name.isnumeric():
-                        function_calls.append({"function_name": function_name, "parameters": [param.strip() for param in parameters if len(param.strip()) > 0], "range": (save_index,current_index), "line": line, "line_num":line_index})
-            
-            #get function calls with call function i.e. call infront and no brackets
+            while(line[current_index] not in r" !^'=''\/+-.*\(\)<>^,;:" and current_index >= 0):
+                current_index -= 1
+            current_index +=1
+            function_name = self.get_function_name(line[current_index:index]).strip()
+            paren_candidates.append([function_name,current_index,index,None])
+
+        call_candidates = []
+        if "call " in line:
             function_call_indexes = []
             num_of_single_quotes = 0
             num_of_double_quotes = 0
             buffer = ""
-            #get normal function calls i.e. with parameters and () brackets
             for i in range(len(line)):
                 if line[i] == "'":
                     num_of_single_quotes += 1
@@ -4177,17 +4434,10 @@ class Parser:
                 start_index = index
                 while index<len(line) and line[index] not in " (":
                     index = index+1
-                function_name = line[start_index:index]
-                #don't add duplicates, no need since no parameters
-                if function_name not in [function_call["function_name"] for function_call in function_calls]:
-                    function_name = function_name.strip()
-                    ## % check is since the we can have for example p%inds(1) and %inds(1) would be marked as a function call.
-                    if len(function_name) > 0 and "%" not in function_name and not function_name.isnumeric():
-                        function_calls.append({"function_name": function_name, "parameters": [],"line":line,"range":(save_index,index), "line_num":line_index})
-            
-         
-        res =  [function_call for function_call in function_calls if not function_call["function_name"].isspace()]
-        return res
+                call_candidates.append((line[start_index:index],save_index,index))
+        cached = (paren_candidates, tuple(call_candidates))
+        _function_call_candidates_cache[line] = cached
+        return cached
 
 
 
@@ -5527,7 +5777,6 @@ class Parser:
         lines = subroutine_lines
 
         local_variables = {parameter:v for parameter,v in self.get_variables(subroutine_lines, {},filename, True).items() }
-        variables = merge_dictionaries(self.static_variables,local_variables)
 
         res_init_lines = []
         for line in init_lines:
@@ -6103,9 +6352,12 @@ class Parser:
           profile_replacements[f"{var_name}%{field}"] = new_name
 
         res_lines = []
+        #every replacement starts with this and the replaced names have no %
+        replacement_prefix = f"{var_name}%"
         for line_index,line in enumerate(lines):
-            for replacement in profile_replacements:
-                line = line.replace(replacement, profile_replacements[replacement])
+            if replacement_prefix in line:
+                for replacement in profile_replacements:
+                    line = line.replace(replacement, profile_replacements[replacement])
             #add transformed profile lines
             if line_index == 3:
                 for new_name in profile_replacements:
@@ -6860,7 +7112,8 @@ class Parser:
     def get_f_array_access(self,line,segment,local_variables,i,rhs_var,loop_indexes,writes):
 
         in_global_loop = get_if_in_global_loop(loop_indexes)
-        src = merge_dictionaries(local_variables,self.static_variables)
+        #only read: lookups as in merge_dictionaries(local_variables,self.static_variables) without copying
+        src = MergedView(local_variables,self.static_variables)
         if in_global_loop:
             orig_indexes = get_segment_indexes(segment,line, len([src[segment[0]]["dims"]]))
             first_index = orig_indexes[0]
@@ -8235,10 +8488,12 @@ class Parser:
         for replacement in replacements:
             for x in constant_loops_indexes:
                 unrolled_lines.append(replace_variable(lines[x],loop_index,replacement))
+        skipped_indexes = set(constant_loops_indexes) | set(remove_indexes)
+        first_loop_index = constant_loops_indexes[0]
         for line_index,line in enumerate(lines):
-            if line_index not in constant_loops_indexes and line_index not in remove_indexes:
+            if line_index not in skipped_indexes:
                 res_lines.append(line)
-            if line_index == constant_loops_indexes[0]:
+            if line_index == first_loop_index:
                 res_lines.extend(unrolled_lines)
         return (res_lines,found_constant_loop)
     def replace_fortran_indexing_to_c(self,line,variables,loop_indexes):
@@ -9261,6 +9516,11 @@ class Parser:
         #Most put_shared_variable calls are in register_* routines, which are not otherwise parsed
         self.shared_variable_puts = {}
         self.shared_variable_gets = {}
+        #the functions of each file, in the order of func_info
+        funcs_by_file = {}
+        for func in self.func_info:
+            for filename in self.func_info[func].get("lines",{}):
+                funcs_by_file.setdefault(filename,[]).append(func)
         for filename in self.used_files:
             if filename not in self.file_info or "module" not in self.file_info[filename]:
                 continue
@@ -9268,7 +9528,7 @@ class Parser:
             #used_files has all the variants of a module, e.g. both dustdensity and nodustdensity
             if mod in self.chosen_modules and filename.split("/")[-1].split(".")[0].lower() not in self.chosen_modules[mod]:
                 continue
-            for func in self.func_info:
+            for func in funcs_by_file.get(filename,[]):
                 for line in self.func_info[func].get("lines",{}).get(filename,[]):
                     if "shared_variable" not in line:
                         continue
@@ -10416,7 +10676,6 @@ class Parser:
         #if file_paths is [] then the function is only present in the current file and not public
         if file_paths == []:
             file_paths = [filename]
-        modules = self.get_used_modules(lines)
         for line in lines:
                 if line == call_to_expand["line"] or f"{call_to_expand['function_name']}(" in line:
                     if not(line == call_to_expand["line"] or f"{call_to_expand['function_name']}(" in line):
@@ -10693,7 +10952,7 @@ class Parser:
         #move written profiles to local_vars since we know their values
     def normalize_result(self,lines):
         local_variables = {parameter:v for parameter,v in self.get_variables(lines, {},self.file,True).items() }
-        lines = self.transform_pointers(lines,merge_dictionaries(local_variables,self.static_variables))
+        lines = self.transform_pointers(lines,MergedView(local_variables,self.static_variables))
         if(self.offload_type == "stencil"):
             lines = self.transform_pencils(lines,local_variables,"pencil_case",    "ac_transformed_pencil", "p")
             lines = self.transform_pencils(lines,local_variables,"internalpencils","ac_transformed_q","q__mod__special")

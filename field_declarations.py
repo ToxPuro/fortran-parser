@@ -65,6 +65,8 @@ modules_without_file_flag = ("viscosity", "particles")
 
 
 def strip_comment(line):
+    if "!" not in line:
+        return line
     in_string = None
     for i, char in enumerate(line):
         if in_string:
@@ -77,8 +79,9 @@ def strip_comment(line):
     return line
 
 
+@functools.lru_cache(maxsize=None)
 def get_logical_lines(filename):
-    """Lines without comments, continuation lines joined."""
+    """Lines without comments, continuation lines joined (cached: callers only iterate over them)."""
     with open(filename, errors="replace") as file:
         raw_lines = file.readlines()
     res = []
@@ -94,7 +97,7 @@ def get_logical_lines(filename):
         if buffer.strip():
             res.append(buffer.strip())
         buffer = ""
-    return res
+    return tuple(res)
 
 
 def split_args(args):
