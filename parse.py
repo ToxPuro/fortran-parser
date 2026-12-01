@@ -12111,7 +12111,7 @@ def main():
                         file.write("#include \"../handwritten_end.h\"\n")
                     else:
                         file.write(f"#include \"{subroutine_name}_handwritten_end.h\"\n")
-                if line.strip() in ["headtt__mod__cdata=false","lfirstpoint__mod__cdata=false","lfirstpoint__mod__cdata=true","lcommunicate=!early_finalize","dline_1__mod__cdata.z = dline_1__mod__cdata.z*AC_nphis1__mod__cdata[AC_m__mod__cdata-1]","lproc_print__mod__cdata=false","lproc_print__mod__cdata=true"]:
+                if line.strip() in ["headtt__mod__cdata=false","lfirstpoint__mod__cdata=false","lfirstpoint__mod__cdata=true","lcommunicate=!early_finalize","lproc_print__mod__cdata=false","lproc_print__mod__cdata=true"]:
                     continue
                 if line != "real3 ac_transformed_pencil_":
                   file.write(f"{line}\n") 
@@ -12120,7 +12120,7 @@ def main():
             res[-1] = ""
             file = open("rhs.ac","w")
             for i,line in enumerate(res):
-                if line.strip() in ["headtt__mod__cdata=false","lfirstpoint__mod__cdata=false","lfirstpoint__mod__cdata=true","lcommunicate=!early_finalize","dline_1__mod__cdata.z = dline_1__mod__cdata.z*AC_nphis1__mod__cdata[AC_m__mod__cdata-1]","lproc_print__mod__cdata=false","lproc_print__mod__cdata=true"]:
+                if line.strip() in ["headtt__mod__cdata=false","lfirstpoint__mod__cdata=false","lfirstpoint__mod__cdata=true","lcommunicate=!early_finalize","lproc_print__mod__cdata=false","lproc_print__mod__cdata=true"]:
                     continue
                 if line != "real3 ac_transformed_pencil_":
                   file.write(f"{line}\n") 
