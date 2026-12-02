@@ -6,93 +6,195 @@ on:
       - main
   schedule:
       - cron: "0 * * * *"
+  workflow_dispatch:
+
+# runs wait for each other, so that two of them never commit at the same time
+concurrency:
+  group: fortran-code-update
+  cancel-in-progress: false
 
 jobs:
-  build:
+  # Skip everything if Pencil Code, the parser and Astaroth have not changed since the last successful run
+  check:
+    runs-on: ubuntu-latest
+    outputs:
+      key: ${{ steps.key.outputs.key }}
+      skip: ${{ steps.lookup.outputs.cache-hit == 'true' && github.event_name == 'schedule' }}
+    steps:
+      - name: Revisions to update
+        id: key
+        run: |
+          pencil=$(git ls-remote https://github.com/pencil-code/pencil-code.git refs/heads/master | cut -f1)
+          parser=$(git ls-remote https://github.com/ToxPuro/fortran-parser.git refs/heads/main | cut -f1)
+          astaroth=$(git ls-remote https://bitbucket.org/jpekkila/astaroth.git refs/heads/pencil-a | cut -f1)
+          echo "key=gpu-update-$pencil-$parser-$astaroth" >> $GITHUB_OUTPUT
+      - name: Already done?
+        id: lookup
+        uses: actions/cache/restore@v4
+        with:
+          path: done.txt
+          key: ${{ steps.key.outputs.key }}
+          lookup-only: true
+
+  # Modify the sources for all samples of the GPU auto-test. Only the transpiler is run (no compilation),
+  # so this takes ~10-20 s per sample. The result is passed on as a patch.
+  update:
+    needs: check
+    if: needs.check.outputs.skip != 'true'
     runs-on: ubuntu-latest
     container:
       image: nvidia/cuda:12.9.0-devel-ubuntu24.04
-
-    timeout-minutes: 360
+    timeout-minutes: 120
+    outputs:
+      changed: ${{ steps.patch.outputs.changed }}
+      samples: ${{ steps.samples.outputs.samples }}
+      pencil-sha: ${{ steps.revisions.outputs.pencil }}
+      parser-sha: ${{ steps.revisions.outputs.parser }}
+      astaroth-sha: ${{ steps.revisions.outputs.astaroth }}
     steps:
-      - name: Set timezone
-        run: ln -fs /usr/share/zoneinfo/Europe/Helsinki /etc/localtime
+      - uses: actions/checkout@v4
 
-      - name: Install dependencies
-        run: |
-          export DEBIAN_FRONTEND=noninteractive
-          apt-get update
-          apt-get install -y apt-transport-https ca-certificates gnupg software-properties-common wget
-          wget -O - https://apt.kitware.com/keys/kitware-archive-latest.asc 2>/dev/null | gpg --dearmor - | tee /etc/apt/trusted.gpg.d/kitware.gpg >/dev/null
-          apt-add-repository 'deb https://apt.kitware.com/ubuntu/ noble main'
-          apt-get update
-          apt-get install -y cmake flex bison openmpi-bin libopenmpi-dev gfortran git python3 python3-numpy python3-pandas libhdf5-openmpi-dev hdf5-tools
+      - uses: ./.github/actions/setup-pencil
 
-      - name: Checkout code
-        uses: actions/checkout@v4
-        with:
-          submodules: true
-
-      - name: Setup
-        shell: bash
-        run: |
-          git clone --recurse-submodules --remote https://github.com/pencil-code/pencil-code.git
-          cd pencil-code
-
-      - name: Samples
+      - name: Update the sources
         shell: bash
         run: |
           cd pencil-code
           export PENCIL_USER=GPU_AUTOTEST
           source sourceme.sh || true
           cd src/astaroth
-          # run over the samples of the GPU auto-test (@gpu_tests in bin/pc_auto-test),
-          # rebuilding each one from scratch after the update
-          python3 update_fortran.py -p $PENCIL_HOME --gpu-autotest --verify
+          python3 update_fortran.py -p $PENCIL_HOME --gpu-autotest
 
-      # The Astaroth build writes its output only to src/astaroth/ac_build.log, so show it when the build breaks
-      - name: Print Astaroth build logs
-        if: failure()
-        shell: bash
-        run: |
-          shopt -s nullglob globstar
-          logs=(pencil-code/samples/**/src/astaroth/ac_build.log)
-          if [ ${#logs[@]} -eq 0 ]; then echo "No ac_build.log found"; exit 0; fi
-          # newest last: that is the sample that was being built when the step failed
-          for log in $(ls -tr "${logs[@]}"); do
-            echo "::group::$log"
-            cat "$log"
-            echo "::endgroup::"
-          done
-          newest=$(ls -t "${logs[@]}" | head -1)
-          echo "::error file=$newest::Last 60 lines of $newest"
-          tail -n 60 "$newest"
-
-      - name: Upload Astaroth build logs
-        if: failure()
-        uses: actions/upload-artifact@v4
-        with:
-          name: ac_build-logs
-          path: pencil-code/samples/**/src/astaroth/ac_build.log
-          if-no-files-found: ignore
-
-      - name: CommitAndPush
-        continue-on-error: true
+      # update_fortran.py updates the submodules itself, so take the revisions after it
+      - name: Revisions used
+        id: revisions
         shell: bash
         run: |
           cd pencil-code
+          echo "pencil=$(git rev-parse HEAD)" >> $GITHUB_OUTPUT
+          echo "parser=$(git -C fortran-parser rev-parse HEAD)" >> $GITHUB_OUTPUT
+          echo "astaroth=$(git -C src/astaroth/submodule rev-parse HEAD)" >> $GITHUB_OUTPUT
+
+      - name: Samples
+        id: samples
+        shell: bash
+        run: |
+          cd pencil-code/src/astaroth
+          samples=$(python3 update_fortran.py -p $GITHUB_WORKSPACE/pencil-code --gpu-autotest --list \
+                    | python3 -c 'import json,sys; print(json.dumps(sys.stdin.read().split()))')
+          echo "samples=$samples" >> $GITHUB_OUTPUT
+
+      - name: Make patch
+        id: patch
+        shell: bash
+        run: |
+          cd pencil-code
+          git config --global --add safe.directory '*'
+          git add src/*.f90 src/cparam_enum.h src/special/*.f90 src/astaroth/DSL
+          git diff --cached --binary > $GITHUB_WORKSPACE/gpu-update.patch
+          git diff --cached --stat
+          if [ -s $GITHUB_WORKSPACE/gpu-update.patch ]; then
+            echo "changed=true" >> $GITHUB_OUTPUT
+          else
+            echo "changed=false" >> $GITHUB_OUTPUT
+          fi
+
+      - uses: actions/upload-artifact@v4
+        if: steps.patch.outputs.changed == 'true'
+        with:
+          name: gpu-update-patch
+          path: gpu-update.patch
+
+  # Check in parallel that every sample builds from scratch with the final (patched) sources.
+  verify:
+    needs: update
+    if: needs.update.outputs.changed == 'true'
+    runs-on: ubuntu-latest
+    container:
+      image: nvidia/cuda:12.9.0-devel-ubuntu24.04
+    timeout-minutes: 120
+    strategy:
+      fail-fast: true
+      matrix:
+        sample: ${{ fromJSON(needs.update.outputs.samples) }}
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: ./.github/actions/setup-pencil
+        with:
+          pencil-sha: ${{ needs.update.outputs.pencil-sha }}
+          parser-sha: ${{ needs.update.outputs.parser-sha }}
+          astaroth-sha: ${{ needs.update.outputs.astaroth-sha }}
+
+      - uses: actions/download-artifact@v4
+        with:
+          name: gpu-update-patch
+
+      - name: Build ${{ matrix.sample }}
+        shell: bash
+        run: |
+          cd pencil-code
+          git apply $GITHUB_WORKSPACE/gpu-update.patch
+          export PENCIL_USER=GPU_AUTOTEST
+          source sourceme.sh || true
+          cd src/astaroth
+          python3 update_fortran.py -p $PENCIL_HOME -s ${{ matrix.sample }} --verify-only
+
+      # The Astaroth build writes its output only to src/astaroth/ac_build.log, so show it when the build breaks
+      - name: Print Astaroth build log
+        if: failure()
+        shell: bash
+        run: |
+          log=pencil-code/samples/${{ matrix.sample }}/src/astaroth/ac_build.log
+          [ -f "$log" ] || log=pencil-code/samples/build-samples/${{ matrix.sample }}/src/astaroth/ac_build.log
+          if [ ! -f "$log" ]; then echo "No ac_build.log found"; exit 0; fi
+          echo "::group::$log"; cat "$log"; echo "::endgroup::"
+          echo "::error file=$log::Last 60 lines of $log"
+          tail -n 60 "$log"
+
+      - name: Upload Astaroth build log
+        if: failure()
+        uses: actions/upload-artifact@v4
+        with:
+          name: ac_build-log-${{ strategy.job-index }}
+          path: pencil-code/samples/**/src/astaroth/ac_build.log
+          if-no-files-found: ignore
+
+  commit:
+    needs: [update, verify]
+    if: needs.update.outputs.changed == 'true'
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          name: gpu-update-patch
+
+      # no continue-on-error: if the push fails, the revisions are not marked done and the next run retries
+      - name: CommitAndPush
+        shell: bash
+        run: |
+          git clone -q https://github.com/pencil-code/pencil-code.git
+          cd pencil-code
+          git checkout -q -B master ${{ needs.update.outputs.pencil-sha }}
+          git apply --index $GITHUB_WORKSPACE/gpu-update.patch
           git config --global user.email "touko.puro@aalto.fi"
           git config --global user.name "ToxPuro"
           git remote set-url origin https://ToxPuro:${{ secrets.PENCIL_PASSWORD }}@pencil-code.org/git/
-          git add src/*.f90
-          git add src/cparam_enum.h
-          git add src/special/*.f90
-          git add src/astaroth/DSL
           git commit -m"Automatic commit to keep code GPU-enabled"
           git status -uno
-          git pull
-          git push
+          git pull --no-rebase origin master
+          git push origin HEAD:master
 
-
-
-
+  # Remember that these revisions are done, so that the hourly runs skip them
+  done:
+    needs: [check, update, verify, commit]
+    if: >-
+      always() && needs.update.result == 'success' &&
+      (needs.update.outputs.changed != 'true' || (needs.verify.result == 'success' && needs.commit.result == 'success'))
+    runs-on: ubuntu-latest
+    steps:
+      - run: echo done > done.txt
+      - uses: actions/cache/save@v4
+        with:
+          path: done.txt
+          key: ${{ needs.check.outputs.key }}
