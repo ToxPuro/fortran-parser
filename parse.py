@@ -2004,11 +2004,13 @@ def pushpar_dim(dim):
 
 _remove_mod_re = re.compile(r"__mod__[^ \[\]':.;!,/*+\-<>=()]*",re.IGNORECASE)
 _remove_mod_twice_re = re.compile(r"__mod__[^ \[\]':.;!,/*+\-<>=()]*__mod__",re.IGNORECASE)
+def is_ascii(x):
+  return all(ord(c) < 128 for c in x)
 def remove_mod(x):
   if "__mod__" not in x.lower():
     return x
   #a word with a single __mod__ loses everything from __mod__ on; words with several __mod__ take the general path below
-  if x.isascii() and not _remove_mod_twice_re.search(x):
+  if isascii(x) and not _remove_mod_twice_re.search(x):
     return _remove_mod_re.sub("",x)
   remove_indexes = set()
   buffer = ""
