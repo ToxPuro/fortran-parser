@@ -1,5 +1,6 @@
 
 import math
+import sys
 import re
 import os
 import csv
@@ -3316,6 +3317,39 @@ class Parser:
             while value in self.known_values:
                 value = self.known_values[value]
         return simplify(value)
+
+    def get_nghost(self):
+        #nghost is a cparam set by the chosen deriv module (e.g. noderiv.f90 has nghost=0)
+        if "nghost__mod__cparam" in self.static_variables and "value" in self.static_variables["nghost__mod__cparam"]:
+            value = self.evaluate_integer(self.static_variables["nghost__mod__cparam"]["value"])
+            if value.isnumeric():
+                return int(value)
+        return int(nghost_val)
+
+    def map_l1_l2_on_nx_dims(self,var,var_dims,indexes,line):
+        #l1:l2 = nghost+1:nghost+nx is the inner range of an (mx) dimension. On a dimension declared (nx) it is the whole
+        #range when nghost=0 (then mx=nx, e.g. 0d/1d ODE-like samples using noderiv) and out of bounds otherwise
+        #(l2 = nghost+nx > nx). In the first case it is mapped to ":", in the second we stop with a clear error
+        #instead of emitting a line the DSL compiler cannot parse.
+        res = list(indexes)
+        for i,(dim,index) in enumerate(zip(var_dims,indexes)):
+            if remove_mod(dim).strip() != "nx" or index.count(":") != 1:
+                continue
+            lower, upper = [remove_mod(part).strip() for part in index.split(":")]
+            if upper != "l2":
+                continue
+            nghost = self.get_nghost()
+            if nghost == 0 and lower in ["l1","1"]:
+                res[i] = ":"
+                continue
+            name = remove_mod(var)
+            where = f" in module {get_mod(var)}" if "__mod__" in var else ""
+            print(f"\nERROR: out of bounds access {name}({lower}:{upper}){where}:")
+            print(f"  {name} is declared with dimension (nx) but indexed up to l2=nghost+nx with nghost={nghost}.")
+            print(f"  Use {name}, {name}(:) or {name}(1:nx) instead.")
+            print(f"  In line: {line}\n")
+            sys.exit(1)
+        return res
 
     def evaluate_indexes(self,value):
         if value == ":":
@@ -7779,6 +7813,7 @@ class Parser:
                     if var_dims == ['nx__mod__cparam,9']:
                         var_dims = ['nx__mod__cparam','9']
                     indexes = [self.evaluate_indexes(index) for index  in get_indexes(line[segment[1]:segment[2]],segment[0],0)]
+                    indexes = self.map_l1_l2_on_nx_dims(segment[0],var_dims,indexes,line)
                     is_profile = (
                         segment[0] in self.static_variables
                         and var_dims in [[global_subdomain_range_x],[global_subdomain_range_with_halos_x],[global_subdomain_range_y],[global_subdomain_range_with_halos_y],[global_subdomain_range_z],[global_subdomain_range_with_halos_z],[global_subdomain_range_x,global_subdomain_range_with_halos_y]]
