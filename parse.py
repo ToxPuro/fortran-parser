@@ -2010,7 +2010,7 @@ def remove_mod(x):
   if "__mod__" not in x.lower():
     return x
   #a word with a single __mod__ loses everything from __mod__ on; words with several __mod__ take the general path below
-  if isascii(x) and not _remove_mod_twice_re.search(x):
+  if is_ascii(x) and not _remove_mod_twice_re.search(x):
     return _remove_mod_re.sub("",x)
   remove_indexes = set()
   buffer = ""
