@@ -182,7 +182,7 @@ jobs:
           git remote set-url origin https://ToxPuro:${{ secrets.PENCIL_PASSWORD }}@pencil-code.org/git/
           git commit -m"Automatic commit to keep code GPU-enabled"
           git status -uno
-          git pull --no-rebase origin master
+          git pull --rebase origin master
           git push origin HEAD:master
 
   # Remember that these revisions are done, so that the hourly runs skip them
